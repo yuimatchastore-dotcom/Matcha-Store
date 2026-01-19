@@ -1,38 +1,78 @@
-import { type User, type InsertUser } from "@shared/schema";
-import { randomUUID } from "crypto";
-
-// modify the interface with any CRUD methods
-// you might need
+import { db } from "./db";
+import {
+  products,
+  orders,
+  orderItems,
+  type Product,
+  type InsertProduct,
+  type InsertOrder,
+  type InsertOrderItem,
+  type CreateOrderRequest,
+  type Order
+} from "@shared/schema";
+import { eq } from "drizzle-orm";
 
 export interface IStorage {
-  getUser(id: string): Promise<User | undefined>;
-  getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  getProducts(): Promise<Product[]>;
+  getProduct(id: number): Promise<Product | undefined>;
+  createProduct(product: InsertProduct): Promise<Product>;
+  createOrder(order: CreateOrderRequest): Promise<Order>;
 }
 
-export class MemStorage implements IStorage {
-  private users: Map<string, User>;
-
-  constructor() {
-    this.users = new Map();
+export class DatabaseStorage implements IStorage {
+  async getProducts(): Promise<Product[]> {
+    return await db.select().from(products);
   }
 
-  async getUser(id: string): Promise<User | undefined> {
-    return this.users.get(id);
+  async getProduct(id: number): Promise<Product | undefined> {
+    const [product] = await db.select().from(products).where(eq(products.id, id));
+    return product;
   }
 
-  async getUserByUsername(username: string): Promise<User | undefined> {
-    return Array.from(this.users.values()).find(
-      (user) => user.username === username,
-    );
+  async createProduct(product: InsertProduct): Promise<Product> {
+    const [newProduct] = await db.insert(products).values(product).returning();
+    return newProduct;
   }
 
-  async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
-    const user: User = { ...insertUser, id };
-    this.users.set(id, user);
-    return user;
+  async createOrder(request: CreateOrderRequest): Promise<Order> {
+    // Calculate total and verify products exist
+    let total = 0;
+    const itemsToInsert: { productId: number; quantity: number; price: number }[] = [];
+
+    for (const item of request.items) {
+      const product = await this.getProduct(item.productId);
+      if (!product) {
+        throw new Error(`Product ${item.productId} not found`);
+      }
+      total += product.price * item.quantity;
+      itemsToInsert.push({
+        productId: item.productId,
+        quantity: item.quantity,
+        price: product.price,
+      });
+    }
+
+    // Transaction for order creation
+    return await db.transaction(async (tx) => {
+      const [newOrder] = await tx.insert(orders).values({
+        total,
+        status: 'pending'
+      }).returning();
+
+      if (itemsToInsert.length > 0) {
+        await tx.insert(orderItems).values(
+          itemsToInsert.map(item => ({
+            orderId: newOrder.id,
+            productId: item.productId,
+            quantity: item.quantity,
+            price: item.price
+          }))
+        );
+      }
+
+      return newOrder;
+    });
   }
 }
 
-export const storage = new MemStorage();
+export const storage = new DatabaseStorage();
